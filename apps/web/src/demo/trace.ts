@@ -1,3 +1,4 @@
+// Copyright (c) 2026 Sub Rosa contributors
 // Types for the jury demo trace. Data lives in demo-trace.generated.ts (from agents:e2e).
 
 import { DEMO_TRACE as GENERATED } from "./demo-trace.generated";
@@ -29,6 +30,7 @@ export interface DemoTrace {
     label: string;
     detail: string;
     status: "done" | "active" | "pending";
+    timestampMs?: number;
   }>;
   bidders: Array<{
     label: string;
@@ -87,8 +89,138 @@ export interface DemoTrace {
 
 export const DEMO_TRACE = GENERATED as unknown as DemoTrace;
 
+export interface LifecycleTranscriptRow {
+  phase: LifecyclePhase;
+  phaseIndex: number;
+  timestampMs?: number;
+  eventLabel: string;
+  label: string;
+  detail: string;
+  status: "done" | "active" | "pending";
+}
+
+export function buildLifecycleTranscript(
+  lifecycle: DemoTrace["lifecycle"],
+): LifecycleTranscriptRow[] {
+  const timestampLabels = new Map<number, string>();
+  let nextLabel = 1;
+  return lifecycle.map((step, phaseIndex) => {
+    const timestamp = step.timestampMs;
+    let eventLabel: string;
+    if (timestamp === undefined) {
+      eventLabel = `Phase ${String(phaseIndex + 1).padStart(2, "0")}`;
+    } else {
+      let label = timestampLabels.get(timestamp);
+      if (!label) {
+        label = `Event ${String(nextLabel++).padStart(2, "0")}`;
+        timestampLabels.set(timestamp, label);
+      }
+      eventLabel = label;
+    }
+    return {
+      phase: step.phase,
+      phaseIndex,
+      ...(timestamp === undefined ? {} : { timestampMs: timestamp }),
+      eventLabel,
+      label: step.label,
+      detail: step.detail,
+      status: step.status,
+    };
+  });
+}
+
+export interface LifecyclePlaybackState {
+  activeIndex: number;
+  playing: boolean;
+}
+
+export type LifecyclePlaybackAction =
+  | { type: "seek"; index: number }
+  | { type: "toggle" }
+  | { type: "tick" }
+  | { type: "pause" };
+
+export function reduceLifecyclePlayback(
+  state: LifecyclePlaybackState,
+  action: LifecyclePlaybackAction,
+  rowCount: number,
+): LifecyclePlaybackState {
+  if (rowCount === 0) return { activeIndex: 0, playing: false };
+  if (action.type === "pause") return { ...state, playing: false };
+  if (action.type === "seek") {
+    return {
+      activeIndex: Math.max(0, Math.min(rowCount - 1, action.index)),
+      playing: false,
+    };
+  }
+  if (action.type === "toggle") return { ...state, playing: !state.playing };
+  if (state.activeIndex >= rowCount - 1) {
+    return { ...state, playing: false };
+  }
+  return { ...state, activeIndex: state.activeIndex + 1 };
+}
+
+export function lifecycleKeyboardTarget(
+  key: string,
+  currentIndex: number,
+  rowCount: number,
+): number | undefined {
+  if (rowCount === 0) return undefined;
+  if (key === "Home") return 0;
+  if (key === "End") return rowCount - 1;
+  if (key === "ArrowDown") return Math.min(rowCount - 1, currentIndex + 1);
+  if (key === "ArrowUp") return Math.max(0, currentIndex - 1);
+  return undefined;
+}
+
 export const isTraceSettled = (trace: DemoTrace = DEMO_TRACE) =>
   trace.meta.roundStatus === "Settled";
+
+export interface CanonicalTraceCheck {
+  ok: boolean;
+  errors: string[];
+}
+
+const SETTLE_PHASE: LifecyclePhase = "settle";
+
+/**
+ * Validate that a demo trace is one canonical ordered trace:
+ * every bidder appears exactly once, and there is exactly one settle record
+ * at the end of the lifecycle.
+ */
+export const checkCanonicalTrace = (
+  trace: DemoTrace = DEMO_TRACE,
+): CanonicalTraceCheck => {
+  const errors: string[] = [];
+
+  const seen = new Set<string>();
+  for (const bidder of trace.bidders) {
+    const id = bidder.address;
+    if (!id) {
+      errors.push("bidder missing address");
+      continue;
+    }
+    if (seen.has(id)) {
+      errors.push(`duplicated bidder: ${id}`);
+      continue;
+    }
+    seen.add(id);
+  }
+
+  const settleIndices = trace.lifecycle
+    .map((entry, index) => (entry.phase === SETTLE_PHASE ? index : -1))
+    .filter((index) => index >= 0);
+
+  if (settleIndices.length === 0) {
+    errors.push("missing settle record");
+  } else if (settleIndices.length > 1) {
+    errors.push(`expected one settle record, found ${settleIndices.length}`);
+  } else if (settleIndices[0] !== trace.lifecycle.length - 1) {
+    errors.push("settle record must be the final lifecycle entry");
+  }
+
+  return { ok: errors.length === 0, errors };
+};
 
 export const CAP_SAFETY_COPY = {
   mandateTitle: "Agent mandate caps (off-chain)",

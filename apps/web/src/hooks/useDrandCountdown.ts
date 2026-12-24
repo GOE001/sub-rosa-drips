@@ -1,90 +1,83 @@
-import { useEffect, useState } from "react";
-import { quicknet } from "@sub-rosa/tlock";
+// Copyright (c) 2026 Sub Rosa contributors
+import { useEffect, useRef, useState } from "react";
+import { useTime } from "../lib/time";
 
-const QUICKNET_GENESIS = 1_692_803_367;
-const QUICKNET_PERIOD = 3;
+import { localCountdown, type DrandCountdown } from "../lib/countdown";
+import { observeTime,
+  type ClockJump,
+  type TimingReference,
+} from "../lib/live-timing";
 
-export interface DrandCountdown {
-  loading: boolean;
-  error: string | null;
-  currentRound: number | null;
-  targetRound: number;
-  /** Seconds until target round is expected; 0 when published or past. */
-  secondsRemaining: number;
-  /** Unix seconds when target round is expected. */
-  targetTime: number;
-  published: boolean;
+export { formatCountdown, type DrandCountdown } from "../lib/countdown";
+
+export interface UseDrandCountdownOptions {
+  /** Wall clock source. Defaults to the time context. Injected for tests. */
+  now?: () => number;
+  /** Document to observe. Defaults to the global document. Injected for tests. */
+  document?: Pick<Document, "visibilityState" | "addEventListener" | "removeEventListener"> | null;
 }
 
-function timeOfRound(round: number): number {
-  return QUICKNET_GENESIS + QUICKNET_PERIOD * round;
-}
+/**
+ * Count down to a drand round and refresh on a schedule.
+ *
+ * Re-reads the clock when the tab becomes visible again and flags a clock jump
+ * larger than the threshold, so the UI can warn instead of showing a countdown
+ * that slid because the wall clock moved. The returned object keeps the same
+ * fields as before, plus `clockJump` and `hidden`.
+ */
+export function useDrandCountdown(
+  targetRound: number,
+  pollMs = 1_000,
+  options: UseDrandCountdownOptions = {},
+): DrandCountdown & { clockJump: ClockJump | null; hidden: boolean } {
+  const { clock, scheduler } = useTime();
+  const nowRef = useRef(options.now ?? (() => clock.nowMs()));
+  nowRef.current = options.now ?? (() => clock.nowMs());
+  const docRef = useRef<typeof doc>(options.document ?? (typeof document === "undefined" ? null : document));
+  docRef.current = options.document ?? (typeof document === "undefined" ? null : document);
 
-export function useDrandCountdown(targetRound: number, pollMs = 1000): DrandCountdown {
+  const initialNow = options.now ?? (() => clock.nowMs());
   const [state, setState] = useState<DrandCountdown>(() => ({
-    loading: true,
+    loading: false,
     error: null,
-    currentRound: null,
-    targetRound,
-    secondsRemaining: 0,
-    targetTime: timeOfRound(targetRound),
-    published: false,
+    ...localCountdown(targetRound, initialNow()),
   }));
+  const [clockJump, setClockJump] = useState<ClockJump | null>(null);
+  const [hidden, setHidden] = useState(false);
+  const referenceRef = { current: null as TimingReference | null };
 
   useEffect(() => {
     let cancelled = false;
-    const client = quicknet();
+    let handle: ReturnType<typeof setInterval> | undefined;
 
-    async function tick() {
-      try {
-        const info = await client.chain().info();
-        const genesis = info.genesis_time;
-        const period = info.period;
-        const now = Math.floor(Date.now() / 1000);
-        const currentRound = Math.floor((now - genesis) / period);
-        const targetTime = genesis + period * targetRound;
-        const published = currentRound >= targetRound;
-        const secondsRemaining = published ? 0 : Math.max(0, targetTime - now);
-
-        if (!cancelled) {
-          setState({
-            loading: false,
-            error: null,
-            currentRound,
-            targetRound,
-            secondsRemaining,
-            targetTime,
-            published,
-          });
-        }
-      } catch (e) {
-        if (!cancelled) {
-          setState((s) => ({
-            ...s,
-            loading: false,
-            error: e instanceof Error ? e.message : String(e),
-          }));
-        }
-      }
+    function read() {
+      if (cancelled) return;
+      const nowMs = nowRef.current();
+      const previous = referenceRef.current;
+      const observation = observeTime(previous, nowMs);
+      referenceRef.current = observation.reference;
+      setClockJump(observation.jump);
+      const countdown = localCountdown(targetRound, nowMs);
+      setState({ loading: false, error: null, ...countdown });
     }
 
-    void tick();
-    const id = window.setInterval(() => void tick(), pollMs);
+    const doc = docRef.current;
+    function onVisibilityChange() {
+      if (!doc) return;
+      setHidden(doc.visibilityState === "hidden");
+      read();
+    }
+
+    read();
+    handle = scheduler.setInterval(read, pollMs);
+    doc?.addEventListener("visibilitychange", onVisibilityChange);
+
     return () => {
       cancelled = true;
-      window.clearInterval(id);
+      if (handle !== undefined) scheduler.clear(handle);
+      doc?.removeEventListener("visibilitychange", onVisibilityChange);
     };
-  }, [targetRound, pollMs]);
+  }, [targetRound, pollMs, scheduler]);
 
-  return state;
-}
-
-export function formatCountdown(seconds: number): string {
-  if (seconds <= 0) return "published";
-  const h = Math.floor(seconds / 3600);
-  const m = Math.floor((seconds % 3600) / 60);
-  const s = seconds % 60;
-  if (h > 0) return `${h}h ${m}m ${s}s`;
-  if (m > 0) return `${m}m ${s}s`;
-  return `${s}s`;
+  return { ...state, clockJump, hidden };
 }
